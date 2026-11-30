@@ -49,8 +49,8 @@ class PaymentExternalSystemAdapterImpl(
     private val outgoing = Metrics.counter("payment_requests", "stage", "outgoing")
     private val retries = Metrics.counter("payment_retries", "account", accountName)
     private val timeouts = Metrics.counter("payment_attempt_timeouts", "account", accountName)
-    private val attemptTimeoutMillis = (requestAverageProcessingTime.toMillis() * 3 / 2).coerceAtLeast(1)
-
+    private val attemptTimeoutMillis = 1100L 
+    
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int): Boolean {
         val acquireTimeout = deadline - now() - requestAverageProcessingTime.toMillis()
         val acquired = acquireTimeout > 0 && parallelRequestsLimiter.tryAcquire(acquireTimeout, TimeUnit.MILLISECONDS)
