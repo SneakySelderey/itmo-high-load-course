@@ -22,12 +22,12 @@ class PaymentSystemImpl(
         const val MAX_ATTEMPTS = 3
     }
 
-    override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         for (account in paymentAccounts) {
-            var attempt = 1
-            while (!account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline, attempt)) {
-                if (attempt >= MAX_ATTEMPTS) break
-                attempt++
+            if (!account.isEnabled()) continue
+            for (attempt in 1..MAX_ATTEMPTS) {
+                if (now() >= deadline) return
+                if (account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline, attempt)) return
             }
         }
     }

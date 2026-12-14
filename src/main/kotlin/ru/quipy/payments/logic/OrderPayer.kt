@@ -5,14 +5,11 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import ru.quipy.common.utils.CallerBlockingRejectedExecutionHandler
-import ru.quipy.common.utils.NamedThreadFactory
+import jakarta.annotation.PreDestroy
+import kotlinx.coroutines.*
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 
@@ -56,17 +53,10 @@ class OrderPayer {
     private val rejected = Metrics.counter("payment_requests", "stage", "rejected")
     private val finished = Metrics.counter("payment_requests", "stage", "finished")
 
-    private val paymentExecutor by lazy {
-        ThreadPoolExecutor(
-            inFlight,
-            inFlight,
-            0L,
-            TimeUnit.MILLISECONDS,
-            LinkedBlockingQueue(8_000),
-            NamedThreadFactory("payment-submission-executor"),
-            CallerBlockingRejectedExecutionHandler()
-        )
-    }
+    private val paymentScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(128))
+
+    @PreDestroy
+    fun stop() = paymentScope.cancel()
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         if (!takePlaceIfInTime(deadline)) {
@@ -76,7 +66,7 @@ class OrderPayer {
         accepted.increment()
 
         val createdAt = System.currentTimeMillis()
-        paymentExecutor.submit {
+        paymentScope.launch {
             try {
                 val createdEvent = paymentESService.create {
                     it.create(

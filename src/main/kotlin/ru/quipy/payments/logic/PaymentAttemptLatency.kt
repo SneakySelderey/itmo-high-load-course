@@ -2,15 +2,15 @@ package ru.quipy.payments.logic
 
 import io.micrometer.core.instrument.Metrics
 import io.micrometer.core.instrument.Timer
-import okhttp3.Call
-import okhttp3.EventListener
-import okhttp3.Response
-import java.io.IOException
-import java.io.InterruptedIOException
+import kotlinx.coroutines.future.await
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 
-internal class PaymentAttemptLatency(private val account: String) : EventListener.Factory {
+internal class PaymentAttemptLatency(private val account: String) {
     private enum class Outcome(val tag: String) {
         RESPONSE("response"),
         HTTP_ERROR("http_error"),
@@ -21,31 +21,21 @@ internal class PaymentAttemptLatency(private val account: String) : EventListene
 
     private val timers = ConcurrentHashMap<Outcome, Timer>()
 
-    override fun create(call: Call): EventListener = object : EventListener() {
-        private lateinit var sample: Timer.Sample
-        private var outcome = Outcome.RESPONSE
-
-        override fun callStart(call: Call) {
-            sample = Timer.start(Metrics.globalRegistry)
-        }
-
-        override fun responseHeadersEnd(call: Call, response: Response) {
-            outcome = when {
-                response.code == 408 -> Outcome.PROVIDER_TIMEOUT
-                response.isSuccessful -> Outcome.RESPONSE
+    suspend fun send(client: HttpClient, request: HttpRequest): HttpResponse<String> {
+        val sample = Timer.start(Metrics.globalRegistry)
+        var outcome = Outcome.IO_ERROR
+        try {
+            val response = client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).await()
+            outcome = when (response.statusCode()) {
+                408 -> Outcome.PROVIDER_TIMEOUT
+                in 200..299 -> Outcome.RESPONSE
                 else -> Outcome.HTTP_ERROR
             }
-        }
-
-        override fun callEnd(call: Call) {
-            record(outcome)
-        }
-
-        override fun callFailed(call: Call, ioe: IOException) {
-            record(if (ioe is InterruptedIOException) Outcome.CLIENT_TIMEOUT else Outcome.IO_ERROR)
-        }
-
-        private fun record(outcome: Outcome) {
+            return response
+        } catch (e: HttpTimeoutException) {
+            outcome = Outcome.CLIENT_TIMEOUT
+            throw e
+        } finally {
             val timer = timers.computeIfAbsent(outcome) {
                 Timer.builder("payment_attempt_duration")
                     .description("HTTP duration of one payment attempt")
