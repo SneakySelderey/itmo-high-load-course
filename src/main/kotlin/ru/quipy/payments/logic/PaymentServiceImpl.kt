@@ -8,7 +8,7 @@ import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.Executors
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -22,13 +22,16 @@ class PaymentSystemImpl(
         const val MAX_ATTEMPTS = 3
     }
 
-    override suspend fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+    override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long): CompletableFuture<Boolean> {
+        var result = CompletableFuture.completedFuture(false)
         for (account in paymentAccounts) {
-            if (!account.isEnabled()) continue
             for (attempt in 1..MAX_ATTEMPTS) {
-                if (now() >= deadline) return
-                if (account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline, attempt)) return
+                result = result.thenCompose { paid ->
+                    if (paid || now() >= deadline) CompletableFuture.completedFuture(paid)
+                    else account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline, attempt)
+                }
             }
         }
+        return result
     }
 }

@@ -5,11 +5,12 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
-import jakarta.annotation.PreDestroy
-import kotlinx.coroutines.*
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.util.*
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 
@@ -19,6 +20,7 @@ class TooManyRequestsException(val retryAfter: Long) : RuntimeException()
 class OrderPayer {
 
     companion object {
+        internal val paymentExecutor = Executors.newFixedThreadPool(16, NamedThreadFactory("payment"))
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
     }
 
@@ -53,11 +55,6 @@ class OrderPayer {
     private val rejected = Metrics.counter("payment_requests", "stage", "rejected")
     private val finished = Metrics.counter("payment_requests", "stage", "finished")
 
-    private val paymentScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(128))
-
-    @PreDestroy
-    fun stop() = paymentScope.cancel()
-
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
         if (!takePlaceIfInTime(deadline)) {
             rejected.increment()
@@ -66,22 +63,21 @@ class OrderPayer {
         accepted.increment()
 
         val createdAt = System.currentTimeMillis()
-        paymentScope.launch {
-            try {
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
-                }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-            } finally {
-                paymentsInProgress.decrementAndGet()
-                finished.increment()
+        CompletableFuture.runAsync({
+            val createdEvent = paymentESService.create {
+                it.create(
+                    paymentId,
+                    orderId,
+                    amount
+                )
             }
+            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+        }, paymentExecutor).thenCompose {
+            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+        }.whenComplete { _, error ->
+            if (error != null) logger.error("Payment $paymentId failed", error)
+            paymentsInProgress.decrementAndGet()
+            finished.increment()
         }
         return createdAt
     }

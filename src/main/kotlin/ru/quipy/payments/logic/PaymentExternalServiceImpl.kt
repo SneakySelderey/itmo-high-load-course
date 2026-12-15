@@ -3,19 +3,20 @@ package ru.quipy.payments.logic
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.Metrics
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
+import java.util.concurrent.CompletableFuture
 import org.slf4j.LoggerFactory
+import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 
 
 // Advice: always treat time as a Duration
@@ -30,7 +31,7 @@ class PaymentExternalSystemAdapterImpl(
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
         private const val TIMEOUT_RESPONSE_GRACE_MILLIS = 200L
 
-        private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()
+        private val client = HttpClient.newHttpClient()
         val mapper = ObjectMapper().registerKotlinModule()
     }
 
@@ -40,48 +41,35 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val latency = PaymentAttemptLatency(accountName)
-
-    private var nextSendNanos = System.nanoTime()
-
-    @Synchronized
-    private fun reserveSendDelayMillis(latestSend: Long): Long? {
-        val current = System.nanoTime()
-        val waitNanos = (nextSendNanos - current).coerceAtLeast(0)
-        val waitMillis = (waitNanos + 999_999) / 1_000_000
-        if (now() + waitMillis >= latestSend) return null
-        nextSendNanos = current + waitNanos + (1_000_000_000L + rateLimitPerSec - 1) / rateLimitPerSec
-        return waitMillis
-    }
-
-    private val parallelRequestsLimiter = Semaphore(parallelRequests)
+    private val rateLimiter = SlidingWindowRateLimiter(rateLimitPerSec.toLong(), Duration.ofSeconds(1))
+    private val parallelRequestsLimiter = Semaphore(parallelRequests, true)
 
     private val outgoing = Metrics.counter("payment_requests", "stage", "outgoing")
     private val retries = Metrics.counter("payment_retries", "account", accountName)
     private val timeouts = Metrics.counter("payment_attempt_timeouts", "account", accountName)
     private val attemptTimeoutMillis = 2 * requestAverageProcessingTime.toMillis()
-    
-    override suspend fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int): Boolean {
+
+    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int): CompletableFuture<Boolean> {
         val acquireTimeout = deadline - now() - requestAverageProcessingTime.toMillis()
-        var acquired = false
+        val acquired = acquireTimeout > 0 && parallelRequestsLimiter.tryAcquire(acquireTimeout, TimeUnit.MILLISECONDS)
+
+        val transactionId = UUID.randomUUID()
+        var pending: CompletableFuture<HttpResponse<String>>? = null
         try {
-            withTimeoutOrNull(acquireTimeout) {
-                parallelRequestsLimiter.acquire()
-                acquired = true
-            }
-            val latestSend = deadline - requestAverageProcessingTime.toMillis()
-            val waitMillis = if (acquired) reserveSendDelayMillis(latestSend) else null
-            if (waitMillis == null) {
-                paymentESService.update(paymentId) {
-                    it.logProcessing(false, now(), null, reason = "Deadline exceeded")
+            while (true) {
+                if (!acquired || now() + requestAverageProcessingTime.toMillis() >= deadline) {
+                    paymentESService.update(paymentId) {
+                        it.logProcessing(false, now(), null, reason = "Deadline exceeded")
+                    }
+                    logger.warn("[$accountName] Deadline exceeded for payment $paymentId")
+
+                    return CompletableFuture.completedFuture(false)
                 }
-                return false
+                if (rateLimiter.tick()) break
+                Thread.sleep(10L)
             }
-            delay(waitMillis)
 
-            logger.trace("[$accountName] Submitting payment request for payment $paymentId")
-
-            val transactionId = UUID.randomUUID()
+            logger.warn("[$accountName] Submitting payment request for payment $paymentId")
 
             // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
             // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
@@ -89,78 +77,54 @@ class PaymentExternalSystemAdapterImpl(
                 it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
             }
 
-            logger.trace("[$accountName] Submit: $paymentId , txId: $transactionId")
+            logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
-            try {
-                val timeoutMillis = minOf(attemptTimeoutMillis, deadline - now() - TIMEOUT_RESPONSE_GRACE_MILLIS)
-                if (timeoutMillis <= 0) {
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "Deadline exceeded")
-                    }
-                    return false
+            val timeoutMillis = minOf(attemptTimeoutMillis, deadline - now() - TIMEOUT_RESPONSE_GRACE_MILLIS)
+            if (timeoutMillis <= 0) throw HttpTimeoutException("Deadline exceeded")
+            val providerTimeout = Duration.ofMillis(timeoutMillis)
+            val url = "http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$providerTimeout"
+            val request = HttpRequest.newBuilder(URI.create(url))
+                .timeout(providerTimeout.plusMillis(TIMEOUT_RESPONSE_GRACE_MILLIS))
+                .POST(HttpRequest.BodyPublishers.noBody()).build()
+            outgoing.increment()
+            if (attempt > 1) retries.increment()
+            pending = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        } catch (e: Exception) {
+            if (e is HttpTimeoutException) timeouts.increment()
+            paymentESService.update(paymentId) { it.logProcessing(false, now(), transactionId, e.message) }
+            return CompletableFuture.completedFuture(false)
+        } finally {
+            if (acquired && pending == null) parallelRequestsLimiter.release()
+        }
+        return checkNotNull(pending).whenComplete { _, _ -> parallelRequestsLimiter.release() }.handleAsync({ response, error ->
+            val body = when {
+                response?.statusCode() == 408 -> {
+                    timeouts.increment()
+                    ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, "Provider timeout.")
                 }
-                val providerTimeout = Duration.ofMillis(timeoutMillis)
-                val url = "http://$paymentProviderHostPort/external/process".toHttpUrl().newBuilder()
-                    .addQueryParameter("serviceName", serviceName).addQueryParameter("token", token)
-                    .addQueryParameter("accountName", accountName).addQueryParameter("transactionId", transactionId.toString())
-                    .addQueryParameter("paymentId", paymentId.toString()).addQueryParameter("amount", amount.toString())
-                    .addQueryParameter("timeout", providerTimeout.toString()).build()
-                val request = HttpRequest.newBuilder(url.toUri())
-                    .timeout(providerTimeout.plusMillis(TIMEOUT_RESPONSE_GRACE_MILLIS))
-                    .POST(HttpRequest.BodyPublishers.noBody()).build()
-
-                outgoing.increment()
-                if (attempt > 1) retries.increment()
-
-                latency.send(client, request).let { response ->
-                    if (response.statusCode() == 408) {
+                error != null -> {
+                    val cause = error.cause ?: error
+                    val reason = if (cause is HttpTimeoutException) {
                         timeouts.increment()
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, now(), transactionId, reason = "Provider timeout.")
-                        }
-                        return false
-                    }
+                        "Request timeout."
+                    } else cause.message
+                    ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, reason)
+                }
+                else -> {
                     val responseBody = response.body()
-                    val body = try {
+                    try {
                         mapper.readValue(responseBody, ExternalSysResponse::class.java)
                     } catch (e: Exception) {
                         logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.statusCode()}", e)
-                        ExternalSysResponse(transactionId.toString(), paymentId.toString(),false, e.message)
-                    }
-
-                    logger.trace("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
-
-                    // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
-                    // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(body.result, now(), transactionId, reason = body.message)
-                    }
-                    return body.result
-                }
-            } catch (e: Exception) {
-                when (e) {
-                    is CancellationException -> throw e
-                    is HttpTimeoutException -> {
-                        timeouts.increment()
-                        logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
-                        }
-                    }
-
-                    else -> {
-                        logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-
-                        paymentESService.update(paymentId) {
-                            it.logProcessing(false, now(), transactionId, reason = e.message)
-                        }
+                        ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, e.message)
                     }
                 }
             }
-            return false
-        } finally {
-            if (acquired) parallelRequestsLimiter.release()
-        }
+            paymentESService.update(paymentId) {
+                it.logProcessing(body.result, now(), transactionId, reason = body.message)
+            }
+            body.result
+        }, OrderPayer.paymentExecutor)
     }
 
     override fun price() = properties.price
